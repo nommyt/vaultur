@@ -1075,15 +1075,16 @@ const SSO_AUTH_TTL_SECONDS = 10 * 60
 
 // Clients probe this before showing the SSO flow; the token is echoed back on
 // /connect/authorize (ssoToken) but not otherwise consumed.
-function prevalidateHandler(c: Ctx) {
+async function prevalidateHandler(c: Ctx) {
 	const config = c.get("config")
 	if (!ssoConfigured(config)) {
 		return c.json({ message: "SSO sign-in is not available", object: "error" }, 400)
 	}
-	return encodeJwt(
+	const token = await encodeJwt(
 		c.env.JWT_SECRET,
 		basicClaims({ domain: config.domain, kind: "sso", sub: "vaultur", ttlSeconds: 2 * 60 })
-	).then((token) => c.json({ token }))
+	)
+	return c.json({ token })
 }
 identityRoutes.get("/account/prevalidate", prevalidateHandler)
 identityRoutes.get("/sso/prevalidate", prevalidateHandler)
