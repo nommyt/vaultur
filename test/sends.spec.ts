@@ -105,6 +105,36 @@ describe("sends", () => {
 		expect(second.status).toBe(404)
 	})
 
+	it.each(["text", "file"])("atomically limits concurrent %s accesses", async (kind) => {
+		const { access_token } = await registerAndLogin()
+		const file = kind === "file"
+		const res = await api(
+			access_token,
+			"POST",
+			file ? "/api/sends/file/v2" : "/api/sends",
+			textSend({
+				maxAccessCount: 1,
+				...(file ? { type: 1, file: { fileName: "2.file" }, fileLength: 8 } : {})
+			})
+		)
+		const body = (await res.json()) as Record<string, any>
+		const send = file ? body.sendResponse : body
+		const path = file ? send.id + "/access/file/" + send.file.id : "access/" + send.accessId
+		const results = await Promise.all(
+			Array.from(
+				{ length: 8 },
+				async () =>
+					(await SELF.fetch("https://vault.test/api/sends/" + path, { method: "POST", body: "{}" }))
+						.status
+			)
+		)
+		expect(results.sort()).toEqual([200, 404, 404, 404, 404, 404, 404, 404])
+		const view = (await (await api(access_token, "GET", "/api/sends/" + send.id)).json()) as {
+			accessCount: number
+		}
+		expect(view.accessCount).toBe(1)
+	})
+
 	it("runs the file send v2 flow (create → upload → access → download)", async () => {
 		const { access_token: token } = await registerAndLogin()
 		const fileBytes = new Uint8Array([1, 2, 3, 4, 5, 6, 7, 8])

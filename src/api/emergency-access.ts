@@ -1,4 +1,4 @@
-import { and, eq, or } from "drizzle-orm"
+import { and, eq, inArray, ne, or } from "drizzle-orm"
 import { Hono } from "hono"
 import type { Context } from "hono"
 
@@ -6,6 +6,9 @@ import { basicClaims, decodeJwt, encodeJwt, issuer } from "../auth/jwt"
 import { requireAuth, auth } from "../auth/middleware"
 import {
 	ciphers,
+	collections,
+	usersCollections,
+	usersOrganizations,
 	emergencyAccess,
 	nowDb,
 	toApi,
@@ -19,7 +22,7 @@ import { err, notFound } from "../error"
 import { createMailer, mail } from "../services/mail"
 import { passwordFields, findUserByEmail } from "../services/users"
 import { cipherToJson, loadCipherSyncData } from "../services/vault"
-import { EmergencyAccessStatus, EmergencyAccessType } from "../shared"
+import { EmergencyAccessStatus, EmergencyAccessType, MembershipType } from "../shared"
 import { ci, normalizeEmail, uuid } from "../util"
 
 /**
@@ -511,12 +514,33 @@ emergencyAccessRoutes.post("/emergency-access/:id/password", async (c) => {
 	const db = c.get("db")
 	const config = c.get("config")
 	const pw = await passwordFields(newHash, config.passwordIterations)
-	await db
-		.update(users)
-		.set({ ...pw, akey: key, securityStamp: uuid(), updatedAt: nowDb() })
-		.where(eq(users.uuid, ea.grantorUuid))
-	// Takeover disables the grantor's 2FA (vaultwarden behavior)
-	await db.delete(twofactor).where(eq(twofactor.userUuid, ea.grantorUuid))
+	// Do not expose the new password until non-owner access and 2FA are removed.
+	const nonOwner = and(
+		eq(usersOrganizations.userUuid, ea.grantorUuid),
+		ne(usersOrganizations.atype, MembershipType.Owner)
+	)
+	const formerCollections = db
+		.select({ id: collections.uuid })
+		.from(collections)
+		.innerJoin(usersOrganizations, eq(usersOrganizations.orgUuid, collections.orgUuid))
+		.where(nonOwner)
+	await db.batch([
+		db
+			.delete(usersCollections)
+			.where(
+				and(
+					eq(usersCollections.userUuid, ea.grantorUuid),
+					inArray(usersCollections.collectionUuid, formerCollections)
+				)
+			),
+		// Group assignments cascade from the membership.
+		db.delete(usersOrganizations).where(nonOwner),
+		db.delete(twofactor).where(eq(twofactor.userUuid, ea.grantorUuid)),
+		db
+			.update(users)
+			.set({ ...pw, akey: key, securityStamp: uuid(), updatedAt: nowDb() })
+			.where(eq(users.uuid, ea.grantorUuid))
+	])
 
 	return c.body(null, 200)
 })

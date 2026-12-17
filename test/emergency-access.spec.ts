@@ -1,6 +1,15 @@
 import { SELF } from "cloudflare:test"
+import { env } from "cloudflare:workers"
 import { describe, expect, it } from "vitest"
 
+import {
+	createDb,
+	organizations,
+	usersOrganizations,
+	collections,
+	usersCollections
+} from "../src/db"
+import { MembershipType, MembershipStatus } from "../src/shared"
 import { api } from "./helpers"
 
 async function registerUser(email: string) {
@@ -84,12 +93,39 @@ describe("emergency access (takeover, mail disabled)", { timeout: 20_000 }, () =
 		expect(takeoverBody.keyEncrypted).toBe("2.emergencyKey|iv==")
 		expect(takeoverBody.kdf).toBe(0)
 
+		const db = createDb(env.VAULTUR_DB)
+		const { id: userUuid } = (await (
+			await api(grantorToken, "GET", "/api/accounts/profile")
+		).json()) as { id: string }
+		for (const atype of [MembershipType.Owner, MembershipType.Admin, MembershipType.User]) {
+			const orgUuid = "org-" + atype
+			await db
+				.insert(organizations)
+				.values({ uuid: orgUuid, name: orgUuid, billingEmail: grantorEmail })
+			await db.insert(usersOrganizations).values({
+				uuid: crypto.randomUUID(),
+				userUuid,
+				orgUuid,
+				atype,
+				status: MembershipStatus.Confirmed,
+				akey: "2.key"
+			})
+			await db.insert(collections).values({ uuid: orgUuid, orgUuid, name: "2.collection" })
+			await db.insert(usersCollections).values({ userUuid, collectionUuid: orgUuid })
+		}
+
 		// Grantee sets a new master password for the grantor
 		const reset = await api(granteeToken, "POST", `/api/emergency-access/${ea.id}/password`, {
 			newMasterPasswordHash: "new-grantor-hash==",
 			key: "2.newGrantorKey|iv=="
 		})
 		expect(reset.status).toBe(200)
+		expect(await db.select({ role: usersOrganizations.atype }).from(usersOrganizations)).toEqual([
+			{ role: MembershipType.Owner }
+		])
+		expect(await db.select({ id: usersCollections.collectionUuid }).from(usersCollections)).toEqual(
+			[{ id: "org-" + MembershipType.Owner }]
+		)
 
 		// Grantor can now log in with the new password
 		const form = new URLSearchParams({

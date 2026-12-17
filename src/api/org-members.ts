@@ -152,7 +152,7 @@ async function membershipUserDetailsJson(
 			id: r.collectionUuid,
 			readOnly: r.readOnly,
 			hidePasswords: r.hidePasswords,
-			manage: r.manage || (m.atype === MembershipType.Manager && !r.readOnly && !r.hidePasswords)
+			manage: r.manage
 		}))
 	}
 
@@ -951,6 +951,16 @@ async function upsertGroup(c: Ctx, existing: Group | null) {
 	const accessAll = Boolean(ci(body, "accessAll"))
 	const externalId = (ci<string>(body, "externalId") ?? null) as string | null
 
+	const assignments = parseAssignments(ci(body, "collections"))
+	if (assignments.length) {
+		const ids = new Set(assignments.map((a) => a.id))
+		const matches = await db
+			.select({ id: collections.uuid })
+			.from(collections)
+			.where(and(eq(collections.orgUuid, orgId), inArray(collections.uuid, [...ids])))
+		if (matches.length !== ids.size) notFound("Collection not found")
+	}
+
 	const now = nowDb()
 	const group: Group = existing
 		? { ...existing, name, accessAll, externalId, revisionDate: now }
@@ -975,7 +985,7 @@ async function upsertGroup(c: Ctx, existing: Group | null) {
 		await db.insert(groups).values(group)
 	}
 
-	for (const a of parseAssignments(ci(body, "collections"))) {
+	for (const a of assignments) {
 		await db.insert(collectionsGroups).values({
 			collectionsUuid: a.id,
 			groupsUuid: group.uuid,

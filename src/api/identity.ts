@@ -47,7 +47,7 @@ import {
 	preloginResponse,
 	touchUser
 } from "../services/users"
-import { DeviceType, EventType, KdfType, MembershipStatus } from "../shared"
+import { DeviceType, EmergencyAccessStatus, EventType, KdfType, MembershipStatus } from "../shared"
 import { ci, constantTimeEqualStr, normalizeEmail, randomBytes, uuid } from "../util"
 
 export const identityRoutes = new Hono<AppEnv>()
@@ -861,7 +861,36 @@ async function registerHandler(c: Ctx, emailVerification: boolean) {
 
 	let emailVerified = false
 
-	if (emailVerification) {
+	let verifiedEmergencyInvite = false
+	if (acceptEmergencyAccessId || acceptEmergencyAccessInviteToken) {
+		if (!acceptEmergencyAccessId || !acceptEmergencyAccessInviteToken)
+			err("Incomplete emergency access invitation")
+		if (!config.emergencyAccessAllowed) err("Emergency access is not enabled.")
+		let claims: EmergencyInviteClaims
+		try {
+			claims = await decodeJwt<EmergencyInviteClaims>(
+				c.env.JWT_SECRET,
+				acceptEmergencyAccessInviteToken,
+				issuer(config.domain, "emergencyaccessinvite")
+			)
+		} catch {
+			err("Invalid emergency access invite token")
+		}
+		if (claims.email !== email) err("Claim email does not match email")
+		if (claims.emer_id !== acceptEmergencyAccessId) {
+			err("Claim emer_id does not match accept_emergency_access_id")
+		}
+		const invite = await db.query.emergencyAccess.findFirst({
+			where: and(
+				eq(emergencyAccess.uuid, acceptEmergencyAccessId),
+				eq(emergencyAccess.email, email),
+				eq(emergencyAccess.status, EmergencyAccessStatus.Invited)
+			)
+		})
+		if (!invite) err("Invalid emergency access invite")
+		verifiedEmergencyInvite = true
+		emailVerified = true
+	} else if (emailVerification) {
 		if (emailVerificationToken && !acceptEmergencyAccessId && !organizationUserId) {
 			let claims: RegisterVerifyClaims
 			try {
@@ -876,23 +905,6 @@ async function registerHandler(c: Ctx, emailVerification: boolean) {
 			if (claims.sub !== email) err("Email verification token does not match email")
 			if (claims.name != null) name = claims.name
 			emailVerified = Boolean(claims.verified)
-		} else if (acceptEmergencyAccessId && acceptEmergencyAccessInviteToken) {
-			if (!config.emergencyAccessAllowed) err("Emergency access is not enabled.")
-			let claims: EmergencyInviteClaims
-			try {
-				claims = await decodeJwt<EmergencyInviteClaims>(
-					c.env.JWT_SECRET,
-					acceptEmergencyAccessInviteToken,
-					issuer(config.domain, "emergencyaccessinvite")
-				)
-			} catch {
-				err("Invalid emergency access invite token")
-			}
-			if (claims.email !== email) err("Claim email does not match email")
-			if (claims.emer_id !== acceptEmergencyAccessId) {
-				err("Claim emer_id does not match accept_emergency_access_id")
-			}
-			emailVerified = true
 		} else if (organizationUserId && orgInviteToken) {
 			let claims: InviteClaims
 			try {
@@ -950,21 +962,14 @@ async function registerHandler(c: Ctx, emailVerification: boolean) {
 							eq(usersOrganizations.status, MembershipStatus.Invited)
 						)
 					)
-			} else if (
-				!isSignupAllowed(config, email) &&
-				!(await hasEmergencyInvite(db, config, email))
-			) {
+			} else if (!isSignupAllowed(config, email) && !verifiedEmergencyInvite) {
 				err("Registration not allowed or user already exists")
 			}
 		}
 		user = existing
 	} else {
 		const invited = await takeInvitation(db, email)
-		if (
-			!invited &&
-			!isSignupAllowed(config, email) &&
-			!(acceptEmergencyAccessId && acceptEmergencyAccessInviteToken)
-		) {
+		if (!invited && !isSignupAllowed(config, email) && !verifiedEmergencyInvite) {
 			err("Registration not allowed or user already exists")
 		}
 		const shell = newUserShell(email, name)
@@ -1059,12 +1064,6 @@ async function takeInvitation(db: Db, email: string): Promise<boolean> {
 	if (!row) return false
 	await db.delete(invitations).where(eq(invitations.email, email))
 	return true
-}
-
-async function hasEmergencyInvite(db: Db, config: Config, email: string): Promise<boolean> {
-	if (!config.emergencyAccessAllowed) return false
-	const row = await db.query.emergencyAccess.findFirst({ where: eq(emergencyAccess.email, email) })
-	return Boolean(row)
 }
 
 // ---------------------------------------------------------------------------

@@ -12,6 +12,7 @@ import {
 	favorites,
 	folders,
 	foldersCiphers,
+	groups,
 	groupsUsers,
 	organizations,
 	orgPolicies,
@@ -54,7 +55,7 @@ export type CipherSyncType = "user" | "org"
 export async function loadCipherSyncData(
 	db: Db,
 	userUuid: string,
-	syncType: CipherSyncType,
+	syncType: CipherSyncType | "collections",
 	orgUuid?: string
 ): Promise<CipherSyncData> {
 	const data: CipherSyncData = {
@@ -107,7 +108,7 @@ export async function loadCipherSyncData(
 	for (const m of membershipRows) data.members.set(m.orgUuid, m)
 
 	const orgIds = orgUuid ? [orgUuid] : membershipRows.map((m) => m.orgUuid)
-	if (orgIds.length > 0) {
+	if (orgIds.length > 0 && syncType !== "collections") {
 		// Org attachments
 		const orgAttRows = await db
 			.select({ att: attachments })
@@ -134,7 +135,8 @@ export async function loadCipherSyncData(
 			list.push(r.collectionUuid)
 			data.cipherCollections.set(r.cipherUuid, list)
 		}
-
+	}
+	if (membershipRows.length > 0) {
 		// Direct per-user collection access
 		const ucRows = await db
 			.select()
@@ -149,27 +151,46 @@ export async function loadCipherSyncData(
 		}
 
 		// Group-based collection access
-		const memberUuids = membershipRows.map((m) => m.uuid)
-		if (memberUuids.length > 0) {
-			const cgRows = await db
-				.select({
-					collectionUuid: collectionsGroups.collectionsUuid,
-					readOnly: collectionsGroups.readOnly,
-					hidePasswords: collectionsGroups.hidePasswords,
-					manage: collectionsGroups.manage
-				})
-				.from(collectionsGroups)
-				.innerJoin(groupsUsers, eq(collectionsGroups.groupsUuid, groupsUsers.groupsUuid))
-				.where(inArray(groupsUsers.usersOrganizationsUuid, memberUuids))
-			for (const r of cgRows) {
-				const existing = data.userCollectionsGroups.get(r.collectionUuid)
-				// Merge multiple group rows with the most permissive access (vaultwarden semantics)
-				data.userCollectionsGroups.set(r.collectionUuid, {
-					readOnly: existing ? existing.readOnly && r.readOnly : r.readOnly,
-					hidePasswords: existing ? existing.hidePasswords && r.hidePasswords : r.hidePasswords,
-					manage: existing ? existing.manage || r.manage : r.manage
-				})
-			}
+
+		const cgRows = await db
+			.select({
+				collectionUuid: collectionsGroups.collectionsUuid,
+				readOnly: collectionsGroups.readOnly,
+				hidePasswords: collectionsGroups.hidePasswords,
+				manage: collectionsGroups.manage
+			})
+			.from(collectionsGroups)
+			.innerJoin(groups, eq(groups.uuid, collectionsGroups.groupsUuid))
+			.innerJoin(
+				collections,
+				and(
+					eq(collections.uuid, collectionsGroups.collectionsUuid),
+					eq(collections.orgUuid, groups.organizationsUuid)
+				)
+			)
+			.innerJoin(groupsUsers, eq(groups.uuid, groupsUsers.groupsUuid))
+			.innerJoin(
+				usersOrganizations,
+				and(
+					eq(usersOrganizations.uuid, groupsUsers.usersOrganizationsUuid),
+					eq(usersOrganizations.orgUuid, groups.organizationsUuid)
+				)
+			)
+			.where(
+				and(
+					eq(usersOrganizations.userUuid, userUuid),
+					eq(usersOrganizations.status, MembershipStatus.Confirmed),
+					orgUuid ? eq(groups.organizationsUuid, orgUuid) : undefined
+				)
+			)
+		for (const r of cgRows) {
+			const existing = data.userCollectionsGroups.get(r.collectionUuid)
+			// Merge multiple group rows with the most permissive access (vaultwarden semantics)
+			data.userCollectionsGroups.set(r.collectionUuid, {
+				readOnly: existing ? existing.readOnly && r.readOnly : r.readOnly,
+				hidePasswords: existing ? existing.hidePasswords && r.hidePasswords : r.hidePasswords,
+				manage: existing ? existing.manage || r.manage : r.manage
+			})
 		}
 	}
 
@@ -534,7 +555,7 @@ export function collectionToJsonDetails(
 			if (source) {
 				readOnly = source.readOnly
 				hidePasswords = source.hidePasswords
-				manage = isManager && (source.manage || (!source.readOnly && !source.hidePasswords))
+				manage = isManager && Boolean(cu?.manage || cg?.manage)
 			} else {
 				readOnly = false
 				hidePasswords = false
@@ -726,12 +747,14 @@ export async function findCollectionsForUser(
 	const orgIds = [...sync.members.keys()]
 	if (orgIds.length === 0) return []
 	const rows = await db.select().from(collections).where(inArray(collections.orgUuid, orgIds))
-	return rows.filter((col) => {
-		const member = sync.members.get(col.orgUuid)
-		if (!member) return false
-		if (hasFullAccess(member)) return true
-		return sync.userCollections.has(col.uuid) || sync.userCollectionsGroups.has(col.uuid)
-	})
+	return rows.filter((col) => canViewCollection(col, sync))
+}
+
+export function canViewCollection(col: Collection, sync: CipherSyncData): boolean {
+	const member = sync.members.get(col.orgUuid)
+	if (!member) return false
+	if (hasFullAccess(member)) return true
+	return sync.userCollections.has(col.uuid) || sync.userCollectionsGroups.has(col.uuid)
 }
 
 export async function findPoliciesForUser(

@@ -30,7 +30,7 @@ import {
 	type CipherData
 } from "../services/ciphers"
 import { logOrgEvent, logUserEvent } from "../services/events"
-import { hasFullAccess, findConfirmedMembership } from "../services/memberships"
+import { isAtLeast, hasFullAccess, findConfirmedMembership } from "../services/memberships"
 import { Notify } from "../services/notify"
 import { touchUser } from "../services/users"
 import {
@@ -40,7 +40,7 @@ import {
 	isWriteAccessible,
 	loadCipherSyncData
 } from "../services/vault"
-import { EventType, UpdateType } from "../shared"
+import { EventType, MembershipType, UpdateType } from "../shared"
 import { ci, uuid } from "../util"
 
 export const cipherRoutes = new Hono<AppEnv>()
@@ -99,13 +99,17 @@ cipherRoutes.get("/ciphers", async (c) => {
 
 // Org vault listing for the admin console (vaultwarden get_org_details).
 // Registered before /ciphers/:id so the static segment wins.
-cipherRoutes.get("/ciphers/organization-details", async (c) => {
+cipherRoutes.get("/ciphers/organization-details", (c) =>
+	orgVaultDetails(c, c.req.query("organizationId"))
+)
+
+export async function orgVaultDetails(c: Ctx, orgId: string | undefined) {
 	const { user } = auth(c)
 	const db = c.get("db")
-	const orgId = c.req.query("organizationId")
 	if (!orgId) err("organizationId parameter missing")
 	const member = await findConfirmedMembership(db, user.uuid, orgId)
-	if (!member) notFound("You are not a member of this organization")
+	if (!member || !isAtLeast(member.atype, MembershipType.Manager) || !hasFullAccess(member))
+		notFound("Resource not found")
 
 	const sync = await loadCipherSyncData(db, user.uuid, "org", orgId)
 	const rows = await db.select().from(ciphers).where(eq(ciphers.organizationUuid, orgId))
@@ -121,7 +125,7 @@ cipherRoutes.get("/ciphers/organization-details", async (c) => {
 		object: "list",
 		continuationToken: null
 	})
-})
+}
 
 cipherRoutes.get("/ciphers/:id", async (c) => {
 	const { user } = auth(c)
@@ -132,6 +136,8 @@ cipherRoutes.get("/ciphers/:id", async (c) => {
 cipherRoutes.get("/ciphers/:id/admin", async (c) => {
 	const { user } = auth(c)
 	const cipher = await loadCipher(c, c.req.param("id"))
+	if (!cipher.organizationUuid && cipher.userUuid !== user.uuid)
+		notFound("Cipher is not owned by user")
 	if (cipher.organizationUuid) {
 		const member = await findConfirmedMembership(c.get("db"), user.uuid, cipher.organizationUuid)
 		if (!member || !hasFullAccess(member)) err("Cipher is not accessible")
@@ -880,7 +886,7 @@ cipherRoutes.post("/ciphers/purge", async (c) => {
 	const orgId = c.req.query("organizationId")
 	if (orgId) {
 		const member = await findConfirmedMembership(db, user.uuid, orgId)
-		if (!member || !hasFullAccess(member))
+		if (member?.atype !== MembershipType.Owner)
 			err("You do not have permission to purge the organization vault")
 		const orgCiphers = await db.select().from(ciphers).where(eq(ciphers.organizationUuid, orgId))
 		for (const cipher of orgCiphers) await deleteCipher(db, c.get("storage"), cipher)

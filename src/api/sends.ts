@@ -1,4 +1,4 @@
-import { and, eq } from "drizzle-orm"
+import { and, eq, gt, lt, isNull, or, sql } from "drizzle-orm"
 import { Hono } from "hono"
 import type { Context } from "hono"
 
@@ -188,6 +188,27 @@ function checkAccessible(send: Send): void {
 	if (send.disabled) errCode(SEND_INACCESSIBLE_MSG, 404)
 }
 
+// Claim an access atomically after checking the password, before returning data or a file URL.
+async function consumeAccess(db: Db, send: Send) {
+	const now = nowDb()
+	const [row] = await db
+		.update(sends)
+		.set({ accessCount: sql`${sends.accessCount} + 1` })
+		.where(
+			and(
+				eq(sends.uuid, send.uuid),
+				eq(sends.revisionDate, send.revisionDate),
+				eq(sends.disabled, false),
+				gt(sends.deletionDate, now),
+				or(isNull(sends.expirationDate), gt(sends.expirationDate, now)),
+				or(isNull(sends.maxAccessCount), lt(sends.accessCount, sends.maxAccessCount))
+			)
+		)
+		.returning({ accessCount: sends.accessCount })
+	if (!row) errCode(SEND_INACCESSIBLE_MSG, 404)
+	send.accessCount = row.accessCount
+}
+
 async function sendToJsonAccess(db: Db, send: Send): Promise<Record<string, unknown>> {
 	let creatorIdentifier: string | null = null
 	if (!send.hideEmail && send.userUuid) {
@@ -227,8 +248,7 @@ sendAccessRoutes.post("/sends/access/:accessId", async (c) => {
 	}
 
 	if (send.atype === SendType.Text) {
-		send.accessCount += 1
-		await db.update(sends).set({ accessCount: send.accessCount }).where(eq(sends.uuid, send.uuid))
+		await consumeAccess(db, send)
 	}
 	if (send.userUuid) {
 		sendNotifier(c).sendUpdate(UpdateType.SyncSendUpdate, send, [send.userUuid], null)
@@ -253,10 +273,9 @@ sendAccessRoutes.post("/sends/:sendId/access/file/:fileId", async (c) => {
 		if (!(await checkSendPassword(send, password))) err("Invalid password.")
 	}
 
-	await db
-		.update(sends)
-		.set({ accessCount: send.accessCount + 1 })
-		.where(eq(sends.uuid, send.uuid))
+	if (send.atype !== SendType.File || JSON.parse(send.data).id !== fileId)
+		errCode(SEND_INACCESSIBLE_MSG, 404)
+	await consumeAccess(db, send)
 
 	const token = await encodeJwt(
 		c.env.JWT_SECRET,
@@ -495,7 +514,7 @@ sendRoutes.put("/sends/:id", async (c) => {
 
 	const [updated] = await db
 		.update(sends)
-		.set({ ...send })
+		.set({ ...send, accessCount: undefined })
 		.where(eq(sends.uuid, send.uuid))
 		.returning({ uuid: sends.uuid })
 	if (!updated) notFound("Send not found")
@@ -514,7 +533,7 @@ sendRoutes.put("/sends/:id/remove-password", async (c) => {
 	send.revisionDate = nowDb()
 	await db
 		.update(sends)
-		.set({ ...send })
+		.set({ ...send, accessCount: undefined })
 		.where(eq(sends.uuid, send.uuid))
 	sendNotifier(c).sendUpdate(UpdateType.SyncSendUpdate, send, [user.uuid], device.uuid)
 	return c.json(sendToJson(send))
