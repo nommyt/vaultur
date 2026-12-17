@@ -41,7 +41,7 @@
 		"@simplewebauthn/server": "^13.3.2",
 		"drizzle-orm": "^0.45.2",
 		"es-toolkit": "^1.49.0",
-		"hono": "^4.13.13",
+		"hono": "^4.13.27",
 		"jose": "^6.2.3",
 		"mimetext": "^3.0.28",
 		"otpauth": "^9.5.1"
@@ -54,6 +54,7 @@
 		"lefthook": "^2.1.9",
 		"oxfmt": "^0.57.0",
 		"typescript": "^5.9.3",
+		"vite": "^7.3.8",
 		"vitest": "^4.1.12",
 		"wrangler": "^4.151.2"
 	}
