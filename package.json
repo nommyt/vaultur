@@ -40,7 +40,7 @@
 		"@noble/hashes": "^2.2.0",
 		"@simplewebauthn/server": "^13.3.2",
 		"drizzle-orm": "^0.45.2",
-		"es-toolkit": "^1.49.0",
+		"es-toolkit": "^1.53.1",
 		"hono": "^4.13.27",
 		"jose": "^6.2.3",
 		"mimetext": "^3.0.28",
